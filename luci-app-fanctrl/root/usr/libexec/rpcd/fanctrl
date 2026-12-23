@@ -1,0 +1,244 @@
+#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+export PATH
+. /usr/share/libubox/jshn.sh
+. /usr/share/fanctrl/fanctrl-common.sh
+
+sint() { case "$1" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
+
+status_json() {
+	local cooling hwmon raw_temp temp pwm rpm plugin_run ms has_temp=0 has_tach=0
+	cooling="$(get_cooling_device 2>/dev/null || true)"
+	hwmon="$(get_hwmon_dir 2>/dev/null || true)"
+	load_config
+	temp=""; pwm=""; rpm=""; ms=0
+	raw_temp="$(get_highest_temp_c 2>/dev/null || true)"
+	if [ -n "$raw_temp" ]; then has_temp=1; temp="$raw_temp"; fi
+	[ -n "$cooling" ]   && pwm="$(read_pwm_state "$cooling" 2>/dev/null || true)"
+	[ -n "$hwmon" ]     && rpm="$(read_rpm "$hwmon" 2>/dev/null || true)"
+	[ -n "$cooling" ]   && ms="$(read_first_line "$cooling/max_state" 2>/dev/null || true)"
+	temp="$(sint "$temp")"; pwm="$(sint "$pwm")"; rpm="$(sint "$rpm")"; ms="$(sint "$ms")"
+	if has_fan_tach; then has_tach=1; fi
+	[ "$rpm" -gt 0 ] && has_tach=1
+	plugin_run=0
+	if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then plugin_run=1; fi
+	
+	json_init
+	json_add_boolean supported        "$([ "$has_temp" = "1" ] && [ -n "$cooling" ] && echo 1 || echo 0)"
+	json_add_string  temp_path        "sensors-max"
+	json_add_string  cooling_path     "$cooling"
+	json_add_string  hwmon_path       "$hwmon"
+	json_add_string  state            "$(read_first_line "$STATE_FILE" 2>/dev/null || true)"
+	json_add_boolean plugin_running   "$plugin_run"
+	json_add_boolean official_running 0
+	json_add_boolean takeover         "$([ "$enabled" = "1" ] && [ "$plugin_run" = "1" ] && echo 1 || echo 0)"
+	json_add_boolean rpm_supported    "$has_tach"
+	json_add_int     temperature      "$temp"
+	json_add_int     pwm              "$pwm"
+	json_add_int     rpm              "$rpm"
+	json_add_int     max_state        "$ms"
+	
+	json_add_array temps
+	for z in /sys/class/thermal/thermal_zone*; do
+		[ -d "$z" ] || continue
+		tpath="$z/temp"
+		[ -r "$tpath" ] || continue
+		ttype="$(read_first_line "$z/type")"
+		raw="$(read_first_line "$tpath" 2>/dev/null || true)"
+		is_uint "$raw" || continue
+		if [ "$raw" -ge 1000 ]; then cval=$((raw / 1000)); else cval="$raw"; fi
+		json_add_object ""
+		json_add_string name  "${ttype:-thermal}"
+		json_add_string path  "$tpath"
+		json_add_int    value "$cval"
+		json_close_object
+	done
+	w0="$(wifi_temp_c 0 2>/dev/null || true)"
+	is_uint "$w0" && { json_add_object ""; json_add_string name "wifi0"; json_add_string path "/sys/class/hwmon"; json_add_int value "$w0"; json_close_object; }
+	w1="$(wifi_temp_c 1 2>/dev/null || true)"
+	is_uint "$w1" && { json_add_object ""; json_add_string name "wifi1"; json_add_string path "/sys/class/hwmon"; json_add_int value "$w1"; json_close_object; }
+	# 追加 mdio / switch / PHY 类 hwmon 温度（开源主线网口温度）
+	for h in /sys/class/hwmon/hwmon*; do
+		[ -d "$h" ] || continue
+		hname="$(read_first_line "$h/name" 2>/dev/null || true)"
+		case "$hname" in
+			*mdio*|*switch*|*rtl*|*aqr*|*mt753*)
+				for tin in "$h"/temp*_input; do
+					[ -r "$tin" ] || continue
+					raw="$(read_first_line "$tin" 2>/dev/null || true)"
+					is_uint "$raw" || continue
+					if [ "$raw" -ge 1000 ]; then cval=$((raw / 1000)); else cval="$raw"; fi
+					json_add_object ""
+					json_add_string name  "${hname:-eth}"
+					json_add_string path  "$tin"
+					json_add_int    value "$cval"
+					json_close_object
+				done
+				;;
+		esac
+	done
+	json_close_array
+	
+	json_add_object  config
+	json_add_int    enabled        "$(sint "$enabled")"
+	json_add_string mode           "${mode:-auto}"
+	json_add_string auto_strategy  "${auto_strategy:-curve}"
+	json_add_int    start_temp     "$(sint "$start_temp")"
+	json_add_int    wall_temp      "$(sint "$wall_temp")"
+	json_add_int    critical_temp  "$(sint "$critical_temp")"
+	json_add_int    hysteresis     "$(sint "$hysteresis")"
+	json_add_int    start_percent  "$(sint "$start_percent")"
+	json_add_int    max_percent    "$(sint "$max_percent")"
+	json_add_int    manual_percent "$(sint "$manual_percent")"
+	json_add_int    poll_interval  "$(sint "$poll_interval")"
+	json_add_int    auto_temp_low  "$(sint "$auto_temp_low")"
+	json_add_int    auto_temp_mid  "$(sint "$auto_temp_mid")"
+	json_add_int    auto_temp_high "$(sint "$auto_temp_high")"
+	json_add_int    auto_pwm_low   "$(sint "$auto_pwm_low")"
+	json_add_int    auto_pwm_mid   "$(sint "$auto_pwm_mid")"
+	json_add_int    auto_pwm_high  "$(sint "$auto_pwm_high")"
+	json_close_object
+	json_dump
+}
+
+do_set_config() {
+	local v
+	read -r input
+	json_load "$input"
+	json_get_var v enabled        ; enabled="$(clamp_int "${v:-$enabled}" 0 1)"
+	json_get_var v mode           ; case "$v" in auto|manual) mode="$v";; esac
+	json_get_var v auto_strategy  ; case "$v" in curve|step) auto_strategy="$v";; esac
+	json_get_var v start_temp     ; start_temp="$(clamp_int "${v:-$start_temp}" 35 85)"
+	json_get_var v wall_temp      ; wall_temp="$(clamp_int "${v:-$wall_temp}" 40 95)"
+	json_get_var v critical_temp  ; critical_temp="$(clamp_int "${v:-$critical_temp}" 43 105)"
+	json_get_var v hysteresis     ; hysteresis="$(clamp_int "${v:-$hysteresis}" 1 10)"
+	json_get_var v start_percent  ; start_percent="$(clamp_int "${v:-$start_percent}" 0 100)"
+	json_get_var v max_percent    ; max_percent="$(clamp_int "${v:-$max_percent}" 0 100)"
+	json_get_var v poll_interval  ; poll_interval="$(clamp_int "${v:-$poll_interval}" 1 30)"
+	json_get_var v auto_temp_low  ; auto_temp_low="$(clamp_int "${v:-$auto_temp_low}" 0 100)"
+	json_get_var v auto_temp_mid  ; auto_temp_mid="$(clamp_int "${v:-$auto_temp_mid}" 0 100)"
+	json_get_var v auto_temp_high ; auto_temp_high="$(clamp_int "${v:-$auto_temp_high}" 0 100)"
+	json_get_var v auto_pwm_low   ; auto_pwm_low="$(clamp_int "${v:-$auto_pwm_low}" 0 100)"
+	json_get_var v auto_pwm_mid   ; auto_pwm_mid="$(clamp_int "${v:-$auto_pwm_mid}" 0 100)"
+	json_get_var v auto_pwm_high  ; auto_pwm_high="$(clamp_int "${v:-$auto_pwm_high}" 0 100)"
+
+	uci -q set fanctrl.globals.enabled="$enabled"
+	uci -q set fanctrl.globals.mode="$mode"
+	uci -q set fanctrl.globals.auto_strategy="$auto_strategy"
+	uci -q set fanctrl.globals.start_temp="$start_temp"
+	uci -q set fanctrl.globals.wall_temp="$wall_temp"
+	uci -q set fanctrl.globals.critical_temp="$critical_temp"
+	uci -q set fanctrl.globals.hysteresis="$hysteresis"
+	uci -q set fanctrl.globals.start_percent="$start_percent"
+	uci -q set fanctrl.globals.max_percent="$max_percent"
+	uci -q set fanctrl.globals.poll_interval="$poll_interval"
+	uci -q set fanctrl.globals.auto_temp_low="$auto_temp_low"
+	uci -q set fanctrl.globals.auto_temp_mid="$auto_temp_mid"
+	uci -q set fanctrl.globals.auto_temp_high="$auto_temp_high"
+	uci -q set fanctrl.globals.auto_pwm_low="$auto_pwm_low"
+	uci -q set fanctrl.globals.auto_pwm_mid="$auto_pwm_mid"
+	uci -q set fanctrl.globals.auto_pwm_high="$auto_pwm_high"
+	uci -q commit fanctrl
+	
+	[ "$enabled" = "1" ] && stop_thermal_governor
+	/etc/init.d/fanctrl reload >/dev/null 2>&1
+	sleep 3
+	if [ "$enabled" = "1" ]; then
+		if [ ! -f "$PID_FILE" ] || ! kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+			/etc/init.d/fanctrl start >/dev/null 2>&1
+			sleep 2
+		fi
+	fi
+	status_json
+}
+
+do_set_manual() {
+	local percent persist cooling target
+	read -r input
+	json_load "$input"
+	json_get_var percent percent
+	json_get_var persist persist
+	case "$percent" in ''|*[!0-9]*) percent=0 ;; esac
+	percent="$(clamp_int "$percent" 0 100)"
+	uci -q set fanctrl.globals.enabled='1'
+	uci -q set fanctrl.globals.mode='manual'
+	if [ "$persist" = "1" ] || [ "$persist" = "true" ]; then
+		uci -q set fanctrl.globals.manual_percent="$percent"
+	fi
+	uci -q commit fanctrl
+	ensure_run_dir
+	printf '%s\n' "$percent" > "$MANUAL_FILE"
+	load_config
+	cooling="$(get_cooling_device 2>/dev/null || true)"
+	if [ -n "$cooling" ]; then
+		target="$(clamp_int "$percent" 0 "$max_percent")"
+		write_pwm_percent "$cooling" "$target" >/dev/null 2>&1 || true
+	fi
+	if ! [ -f "$PID_FILE" ] || ! kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+		/etc/init.d/fanctrl start >/dev/null 2>&1
+	fi
+	status_json
+}
+
+do_restore_defaults() {
+	uci -q set fanctrl.globals.enabled='0'
+	uci -q set fanctrl.globals.mode='auto'
+	uci -q set fanctrl.globals.auto_strategy='curve'
+	uci -q set fanctrl.globals.start_temp='55'
+	uci -q set fanctrl.globals.wall_temp='72'
+	uci -q set fanctrl.globals.critical_temp='82'
+	uci -q set fanctrl.globals.hysteresis='3'
+	uci -q set fanctrl.globals.start_percent='20'
+	uci -q set fanctrl.globals.max_percent='100'
+	uci -q set fanctrl.globals.manual_percent='0'
+	uci -q set fanctrl.globals.poll_interval='2'
+	uci -q set fanctrl.globals.auto_temp_low='50'
+	uci -q set fanctrl.globals.auto_temp_mid='60'
+	uci -q set fanctrl.globals.auto_temp_high='75'
+	uci -q set fanctrl.globals.auto_pwm_low='20'
+	uci -q set fanctrl.globals.auto_pwm_mid='50'
+	uci -q set fanctrl.globals.auto_pwm_high='100'
+	uci -q commit fanctrl
+	/etc/init.d/fanctrl reload >/dev/null 2>&1
+	status_json
+}
+
+case "$1" in
+	list)
+		json_init
+		json_add_object "get_status"; json_close_object
+		json_add_object "set_config"
+			json_add_string "enabled" "integer"
+			json_add_string "mode" "string"
+			json_add_string "auto_strategy" "string"
+			json_add_string "start_temp" "integer"
+			json_add_string "wall_temp" "integer"
+			json_add_string "critical_temp" "integer"
+			json_add_string "hysteresis" "integer"
+			json_add_string "start_percent" "integer"
+			json_add_string "max_percent" "integer"
+			json_add_string "poll_interval" "integer"
+			json_add_string "auto_temp_low" "integer"
+			json_add_string "auto_temp_mid" "integer"
+			json_add_string "auto_temp_high" "integer"
+			json_add_string "auto_pwm_low" "integer"
+			json_add_string "auto_pwm_mid" "integer"
+			json_add_string "auto_pwm_high" "integer"
+		json_close_object
+		json_add_object "set_manual"
+			json_add_string "percent" "integer"
+			json_add_boolean "persist" "boolean"
+		json_close_object
+		json_add_object "restore_defaults"; json_close_object
+		json_dump
+		;;
+	call)
+		case "$2" in
+			get_status)       status_json ;;
+			set_config)       do_set_config ;;
+			set_manual)       do_set_manual ;;
+			restore_defaults) do_restore_defaults ;;
+			*) echo '{"error":"unknown method"}' ;;
+		esac
+		;;
+esac

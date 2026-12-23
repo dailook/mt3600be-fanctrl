@@ -1,0 +1,7 @@
+{
+	"luci-app-fanctrl": {
+		"description": "Grant access to fan control",
+		"read":  { "ubus": { "fanctrl": [ "get_status" ] }, "uci": [ "fanctrl" ] },
+		"write": { "ubus": { "fanctrl": [ "set_config", "set_manual", "restore_defaults" ] }, "uci": [ "fanctrl" ] }
+	}
+}

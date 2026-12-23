@@ -1,0 +1,74 @@
+#!/bin/sh
+. /usr/share/fanctrl/fanctrl-common.sh
+
+calc_auto_percent() {
+	local temp="$1"
+	if [ "$auto_strategy" = "step" ]; then
+		if [ "$temp" -lt "$auto_temp_low" ]; then printf '0\n'
+		elif [ "$temp" -lt "$auto_temp_mid" ]; then printf '%s\n' "$auto_pwm_low"
+		elif [ "$temp" -lt "$auto_temp_high" ]; then printf '%s\n' "$auto_pwm_mid"
+		else printf '%s\n' "$auto_pwm_high"
+		fi
+	else
+		if [ "$temp" -lt $((start_temp - hysteresis)) ]; then printf '0\n'
+		elif [ "$temp" -ge "$wall_temp" ]; then printf '%s\n' "$max_percent"
+		else
+			local span=$((wall_temp - start_temp))
+			local rise=$((temp - start_temp))
+			[ "$rise" -lt 0 ] && rise=0
+			[ "$span" -le 0 ] && span=1
+			printf '%s\n' $((start_percent + (max_percent - start_percent) * rise / span))
+		fi
+	fi
+}
+apply_manual_file() {
+	if [ -s "$MANUAL_FILE" ]; then
+		local p
+		p="$(read_first_line "$MANUAL_FILE")"
+		manual_percent="$(clamp_int "$p" 0 100)"
+	fi
+}
+cleanup() {
+	[ -n "$cooling" ] && write_pwm_percent "$cooling" 0 >/dev/null 2>&1 || true
+	rm -f "$PID_FILE"
+}
+soft_stop() {
+	[ -n "$cooling" ] && write_pwm_percent "$cooling" 0 >/dev/null 2>&1 || true
+	rm -f "$PID_FILE"
+}
+main() {
+	ensure_run_dir
+	echo $$ > "$PID_FILE"
+	local cooling hwmon fail_count=0 temp percent rpm pwm status
+	cooling="$(get_cooling_device)" || { status_write "unsupported:no-cooling-device"; exit 1; }
+	hwmon="$(get_hwmon_dir || true)"
+	status_write "running"
+	trap 'soft_stop; exit 0' INT TERM
+	while :; do
+		load_config
+		if [ "$enabled" != "1" ]; then
+			status_write "disabled"; write_pwm_percent "$cooling" 0 || true; rm -f "$PID_FILE"; exit 0
+		fi
+		temp="$(get_highest_temp_c)"
+		if [ -z "$temp" ]; then fail_count=$((fail_count + 1)); else fail_count=0; fi
+		if [ "$fail_count" -ge 3 ]; then
+			percent="$max_percent"; status="safe:temperature-read-failed"
+		elif [ -n "$temp" ] && [ "$temp" -ge "$critical_temp" ]; then
+			percent="$max_percent"; status="safe:critical-temperature"
+		elif [ "$mode" = "manual" ]; then
+			apply_manual_file
+			percent="$(clamp_int "$manual_percent" 0 "$max_percent")"; status="manual"
+		else
+			percent="$(calc_auto_percent "$temp")"; status="auto"
+		fi
+		percent="$(clamp_int "$percent" 0 "$max_percent")"
+		if ! write_pwm_percent "$cooling" "$percent"; then
+			status_write "error:pwm-write-failed"; cleanup; exit 1
+		fi
+		rpm="$(read_rpm "$hwmon")"
+		pwm="$(read_pwm_state "$cooling")"
+		status_write "status=$status temperature=${temp:-unknown} pwm=$pwm target=$percent rpm=$rpm"
+		sleep "$poll_interval"
+	done
+}
+main "$@"
